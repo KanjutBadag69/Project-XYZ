@@ -1,0 +1,502 @@
+diff --git a/.github/workflows/build-skyforce.yml b/.github/workflows/build-skyforce.yml
+new file mode 100644
+index 0000000..8d8db61
+--- /dev/null
++++ b/.github/workflows/build-skyforce.yml
+@@ -0,0 +1,27 @@
++name: Build APK (Sky Force touch)
++
++on:
++  push:
++    branches: [ master, main ]
++  workflow_dispatch:
++
++jobs:
++  build:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          submodules: 'true'
++      - uses: actions/setup-java@v4
++        with:
++          distribution: temurin
++          java-version: '21'
++      - uses: android-actions/setup-android@v3
++      - name: Build debug APK
++        run: |
++          chmod +x gradlew
++          ./gradlew assembleDevDebug --no-daemon
++      - uses: actions/upload-artifact@v4
++        with:
++          name: J2ME-Loader-SkyForce-debug-apk
++          path: app/build/outputs/apk/dev/debug/*.apk
+diff --git a/app/src/main/java/javax/microedition/lcdui/Canvas.java b/app/src/main/java/javax/microedition/lcdui/Canvas.java
+index fb026b8..7768d55 100644
+--- a/app/src/main/java/javax/microedition/lcdui/Canvas.java
++++ b/app/src/main/java/javax/microedition/lcdui/Canvas.java
+@@ -38,6 +38,7 @@ import android.util.TypedValue;
+ import android.view.Gravity;
+ import android.view.KeyEvent;
+ import android.view.MotionEvent;
++import ru.playsoftware.j2meloader.skyforce.SkyForceTouchControl;
+ import android.view.Surface;
+ import android.view.SurfaceHolder;
+ import android.view.SurfaceView;
+@@ -163,6 +164,58 @@ public abstract class Canvas extends Displayable {
+ 	private int gamepadAxisMask;
+ 	private int[][] lastPointerPos = new int[20][2];
+ 
++	// ---- Sky Force touch control (swipe: pesawat mengikuti jari) ----
++	private SkyForceTouchControl sfControl;
++	private boolean sfChecked;
++
++	/** Aktif hanya untuk game Sky Force (kelas utama bernama "g"); game lain tidak terpengaruh. */
++	private SkyForceTouchControl skyForce() {
++		if (!sfChecked) {
++			sfChecked = true;
++			if ("g".equals(getClass().getName())) {
++				try {
++					SkyForceTouchControl c = new SkyForceTouchControl(this);
++					c.start();
++					sfControl = c;
++				} catch (Throwable t) {
++					Log.w(TAG, "SkyForce touch control disabled", t);
++				}
++			}
++		}
++		return sfControl;
++	}
++
++	private void skyForceStop() {
++		if (sfControl != null) {
++			sfControl.stop();
++			sfControl = null;
++		}
++		sfChecked = false;
++	}
++
++	private boolean skyForceTouch(MotionEvent event) {
++		SkyForceTouchControl c = skyForce();
++		if (c == null) {
++			return false;
++		}
++		c.setViewport(onX, onY, onWidth > 0 && width > 0 ? (float) onWidth / width : 1f);
++		switch (event.getActionMasked()) {
++			case MotionEvent.ACTION_DOWN:
++				c.touchDown(event.getX(), event.getY());
++				break;
++			case MotionEvent.ACTION_MOVE:
++				c.touchMove(event.getX(), event.getY());
++				break;
++			case MotionEvent.ACTION_UP:
++			case MotionEvent.ACTION_CANCEL:
++				c.touchUp(event.getX(), event.getY());
++				break;
++			default:
++				break;
++		}
++		return true;
++	}
++
+ 	protected Canvas() {
+ 		this(forceFullscreen);
+ 	}
+@@ -603,6 +656,7 @@ public abstract class Canvas extends Displayable {
+ 	@Override
+ 	public void clearDisplayableView() {
+ 		super.clearDisplayableView();
++		skyForceStop();
+ 		layout = null;
+ 		innerView = null;
+ 	}
+@@ -1109,6 +1163,9 @@ public abstract class Canvas extends Displayable {
+ 		@Override
+ 		@SuppressLint("ClickableViewAccessibility")
+ 		public boolean onTouch(View v, MotionEvent event) {
++			if (skyForceTouch(event)) {
++				return true;
++			}
+ 			switch (event.getActionMasked()) {
+ 				case MotionEvent.ACTION_DOWN:
+ 					if (overlay != null) {
+diff --git a/app/src/main/java/ru/playsoftware/j2meloader/skyforce/SkyForceTouchControl.java b/app/src/main/java/ru/playsoftware/j2meloader/skyforce/SkyForceTouchControl.java
+new file mode 100644
+index 0000000..60ce968
+--- /dev/null
++++ b/app/src/main/java/ru/playsoftware/j2meloader/skyforce/SkyForceTouchControl.java
+@@ -0,0 +1,374 @@
++/*
++ * SkyForceTouchControl.java
++ * Kontrol sentuh / swipe untuk Sky Force (Infinite Dreams, J2ME, v0.0.13).
++ * Pesawat bergerak mengikuti jari secara real time.
++ * (Kode asli dari user; hanya ditambah deklarasi package agar bisa dipakai
++ *  di dalam J2ME Loader. Lihat komentar di bawah untuk arti tiap field game.)
++ *
++ *   g  : kelas game utama (extends a -> GameCanvas)
++ *   a  : kelas dasar. Menyimpan state layar + flag tombol (public).
++ *   b  : tilemap/kamera. Dipakai game untuk scroll horizontal level.
++ *
++ *   g.k (int)  posisi X pesawat, fixed-point 8.8
++ *   g.l (int)  posisi Y pesawat, piksel
++ *   g.n (int)  kecepatan horizontal (8.8)
++ *   g.o (int)  kecepatan vertikal
++ *   g.S (int)  < 100 = pesawat bisa dikontrol
++ *   g.j (int)  frame miring pesawat: 0 kiri, 1 tengah, 2 kanan
++ *   g.m (boolean) layar resume setelah pause
++ *   g.l (boolean) auto-fire
++ *   a.a (int)  state layar: 3 = sedang main
++ *   a.g/h/i/j/k (boolean) = kiri/kanan/atas/bawah/fire
++ */
++package ru.playsoftware.j2meloader.skyforce;
++
++import java.lang.reflect.Field;
++import java.lang.reflect.Method;
++
++public final class SkyForceTouchControl {
++
++    /** RELATIVE: pesawat bergerak sebesar geseran jari (tidak melompat saat disentuh).
++     *  ABSOLUTE: pesawat menuju titik di bawah jari (plus offset ke atas). */
++    public enum Mode { RELATIVE, ABSOLUTE }
++
++    // ---- Konstanta game (hasil reverse engineering) ------------------------
++    private static final int STATE_PLAYING   = 3;
++    private static final int SHIP_SIZE       = 19;
++    private static final int FIELD_W         = 128;
++    private static final int FIELD_H         = 128;
++    private static final int MAX_X           = FIELD_W - SHIP_SIZE;   // 109
++    private static final int MAX_Y           = FIELD_H - SHIP_SIZE;   // 109
++    private static final int FIXED_MAX_X     = MAX_X << 8;            // 27904
++    private static final int CAM_STEP_FIXED  = 512;                   // kamera 2 px
++    private static final int CAM_EDGE        = 64;
++    private static final int CONTROLLABLE_S  = 100;
++    private static final int START_COUNTER   = 30;
++
++    // ---- Refleksi ----------------------------------------------------------
++    private final Object game;
++    private final Field fState, fShipX, fShipY, fSpeedX, fSpeedY, fShipS, fTilt,
++            fPaused, fAutoFire, fAutoCnt, fStartCnt, fCam;
++    private final Field fLeft, fRight, fUp, fDown, fFire, fAnyKey;
++    private final Method mCanScrollLeft, mCanScrollRight, mScrollLeft, mScrollRight;
++
++    // ---- Konfigurasi -------------------------------------------------------
++    private Mode mode = Mode.RELATIVE;
++    private float viewLeft = 0f, viewTop = 0f, scale = 1f;   // layar px per game px
++    private float sensitivity = 1.0f;
++    private float fingerOffsetY = 18f;     // game px, khusus ABSOLUTE
++    private float shipCenter = SHIP_SIZE / 2f;
++    private int   maxStepsPerTick = 12;
++    private boolean autoFire = true;
++    private boolean menuGestures = true;
++    private float menuSwipeStepPx = 40f;   // layar px per "tekan arah" di menu
++    private float tapSlopPx = 24f;
++    private long  tapMaxMs = 350;
++    private int   intervalMs = 8;
++
++    // ---- State sentuhan ----------------------------------------------------
++    private boolean down;
++    private float lastX, lastY, downX, downY, curViewX, curViewY;
++    private long downTime;
++    private double pendX, pendY;           // sisa gerak (game px) mode RELATIVE
++    private float menuAccX, menuAccY;
++    private boolean pendingStartPulse;
++    private long releaseAt;
++    private int idleTicks;
++
++    private Thread thread;
++    private volatile boolean running;
++
++    public SkyForceTouchControl(Object gameCanvas) {
++        if (gameCanvas == null) throw new IllegalArgumentException("gameCanvas null");
++        this.game = gameCanvas;
++        Class<?> g = gameCanvas.getClass();
++        Class<?> I = int.class, Z = boolean.class;
++
++        fState    = field(g, "a", I);
++        fShipX    = field(g, "k", I);
++        fShipY    = field(g, "l", I);
++        fSpeedX   = field(g, "n", I);
++        fSpeedY   = field(g, "o", I);
++        fShipS    = field(g, "S", I);
++        fTilt     = field(g, "j", I);
++        fPaused   = field(g, "m", Z);
++        fAutoFire = field(g, "l", Z);
++        fAutoCnt  = field(g, "e", I);
++        fStartCnt = field(g, "c", I);
++        fCam      = fieldByTypeName(g, "a", "b");
++
++        fLeft   = field(g, "g", Z);
++        fRight  = field(g, "h", Z);
++        fUp     = field(g, "i", Z);
++        fDown   = field(g, "j", Z);
++        fFire   = field(g, "k", Z);
++        fAnyKey = field(g, "c", Z);
++
++        Class<?> cam = fCam.getType();
++        mCanScrollLeft  = method(cam, "a", Z);
++        mCanScrollRight = method(cam, "b", Z);
++        mScrollLeft     = method(cam, "b", void.class);
++        mScrollRight    = method(cam, "c", void.class);
++    }
++
++    // ======================= Konfigurasi publik ==============================
++
++    public synchronized void setMode(Mode m)              { this.mode = m; pendX = pendY = 0; }
++    /** Posisi gambar game di dalam view (px) dan skala (px layar per px game). */
++    public synchronized void setViewport(float left, float top, float scale) {
++        this.viewLeft = left; this.viewTop = top; this.scale = scale <= 0 ? 1f : scale;
++    }
++    public synchronized void setSensitivity(float s)      { this.sensitivity = s; }
++    public synchronized void setFingerOffsetY(float gamePx){ this.fingerOffsetY = gamePx; }
++    public synchronized void setShipCenterOffset(float px){ this.shipCenter = px; }
++    public synchronized void setMaxStepsPerTick(int n)    { this.maxStepsPerTick = Math.max(1, n); }
++    public synchronized void setAutoFire(boolean on)      { this.autoFire = on; }
++    /** Tap = FIRE (pilih) dan swipe = arah, saat TIDAK sedang main (menu, dll). */
++    public synchronized void setMenuGestures(boolean on)  { this.menuGestures = on; }
++    public synchronized void setTickIntervalMs(int ms)    { this.intervalMs = Math.max(1, ms); }
++
++    // ======================= Event sentuh ====================================
++
++    public synchronized void touchDown(float x, float y) {
++        down = true;
++        lastX = downX = curViewX = x;
++        lastY = downY = curViewY = y;
++        downTime = System.currentTimeMillis();
++        pendX = pendY = 0;
++        menuAccX = menuAccY = 0;
++        if (isPlayingState() && getInt(fStartCnt) <= START_COUNTER && !paused()) {
++            pendingStartPulse = true;      // layar "tekan fire untuk mulai"
++        }
++    }
++
++    public synchronized void touchMove(float x, float y) {
++        if (!down) return;
++        float dx = x - lastX, dy = y - lastY;
++        lastX = curViewX = x;
++        lastY = curViewY = y;
++
++        if (isPlayingState()) {
++            pendX += dx / scale * sensitivity;
++            pendY += dy / scale * sensitivity;
++        } else if (menuGestures) {
++            menuAccX += dx;
++            menuAccY += dy;
++            while (menuAccY <= -menuSwipeStepPx) { pulse(fUp);    menuAccY += menuSwipeStepPx; }
++            while (menuAccY >=  menuSwipeStepPx) { pulse(fDown);  menuAccY -= menuSwipeStepPx; }
++            while (menuAccX <= -menuSwipeStepPx) { pulse(fLeft);  menuAccX += menuSwipeStepPx; }
++            while (menuAccX >=  menuSwipeStepPx) { pulse(fRight); menuAccX -= menuSwipeStepPx; }
++        }
++    }
++
++    public synchronized void touchUp(float x, float y) {
++        if (!down) return;
++        down = false;
++        pendX = pendY = 0;
++        long dt = System.currentTimeMillis() - downTime;
++        float mx = x - downX, my = y - downY;
++        boolean isTap = dt <= tapMaxMs && (mx * mx + my * my) <= tapSlopPx * tapSlopPx;
++        if (isTap && menuGestures && !isPlayingState()) pulse(fire());
++        if (isPlayingState()) setInt(fTilt, 1);
++    }
++
++    // ======================= Loop ============================================
++
++    /** Jalankan thread internal yang memanggil tick() tiap intervalMs. */
++    public synchronized void start() {
++        if (running) return;
++        running = true;
++        thread = new Thread(new Runnable() {
++            public void run() {
++                while (running) {
++                    try { tick(); } catch (RuntimeException ignore) { }
++                    try { Thread.sleep(intervalMs); } catch (InterruptedException e) { return; }
++                }
++            }
++        }, "SkyForceTouchControl");
++        thread.setDaemon(true);
++        thread.start();
++    }
++
++    public synchronized void stop() {
++        running = false;
++        if (thread != null) thread.interrupt();
++        thread = null;
++        releaseKeys();
++    }
++
++    /** Terapkan gerak jari ke pesawat. Aman dipanggil dari thread mana pun. */
++    public synchronized void tick() {
++        if (releaseAt != 0 && System.currentTimeMillis() >= releaseAt) releaseKeys();
++
++        if (pendingStartPulse) {
++            pendingStartPulse = false;
++            pulse(fire());
++        }
++        if (!isPlayingState() || paused()) return;
++
++        int s = getInt(fShipS);
++        if (s >= CONTROLLABLE_S || getInt(fStartCnt) <= START_COUNTER) return;
++
++        if (autoFire && down && !getBool(fAutoFire)) {      // sama seperti toggle di game
++            setBool(fAutoFire, true);
++            setInt(fAutoCnt, 0);
++        }
++        if (!down) { setInt(fTilt, 1); return; }
++
++        double wantX, wantY;
++        if (mode == Mode.ABSOLUTE) {
++            double gx = (curViewX - viewLeft) / scale - shipCenter;
++            double gy = (curViewY - viewTop) / scale - shipCenter - fingerOffsetY;
++            gx = clamp(gx, 0, MAX_X);
++            gy = clamp(gy, 0, MAX_Y);
++            wantX = gx - getInt(fShipX) / 256.0;
++            wantY = gy - getInt(fShipY);
++        } else {
++            wantX = pendX;
++            wantY = pendY;
++        }
++
++        int tilt = -1;                       // -1 = tidak ada gerak horizontal
++        // --- horizontal ---
++        int spdX = getInt(fSpeedX);
++        double freeStep = (spdX + CAM_STEP_FIXED) / 256.0;
++        for (int i = 0; i < maxStepsPerTick; i++) {
++            if (wantX >= freeStep / 2) {
++                double before = getInt(fShipX) / 256.0;
++                stepRight(spdX);
++                double moved = getInt(fShipX) / 256.0 - before;
++                wantX -= (moved > 0 ? moved : wantX);       // mentok di tepi: buang sisa
++                tilt = 2;
++            } else if (wantX <= -freeStep / 2) {
++                double before = getInt(fShipX) / 256.0;
++                stepLeft(spdX);
++                double moved = before - getInt(fShipX) / 256.0;
++                wantX += (moved > 0 ? moved : -wantX);
++                tilt = 0;
++            } else break;
++        }
++
++        // --- vertikal ---
++        int up = getInt(fSpeedY), dn = up + 2;
++        for (int i = 0; i < maxStepsPerTick; i++) {
++            if (wantY <= -up / 2.0) {
++                int y0 = getInt(fShipY);
++                int y1 = Math.max(0, y0 - up);
++                setInt(fShipY, y1);
++                wantY += (y0 - y1 > 0 ? (y0 - y1) : -wantY);
++            } else if (wantY >= dn / 2.0) {
++                int y0 = getInt(fShipY);
++                int y1 = y0 + dn;
++                if (y1 > MAX_Y) y1 = MAX_Y;
++                setInt(fShipY, y1);
++                wantY -= (y1 - y0 > 0 ? (y1 - y0) : wantY);
++            } else break;
++        }
++
++        if (mode == Mode.RELATIVE) { pendX = wantX; pendY = wantY; }
++
++        // --- animasi miring pesawat (game me-reset ke 1 tiap frame-nya) ---
++        if (tilt >= 0) {
++            setInt(fTilt, tilt);
++            idleTicks = 0;
++        } else if (++idleTicks > 3) {
++            setInt(fTilt, 1);
++        }
++    }
++
++    // ======================= Gerak = salinan logika game =====================
++
++    /** Salinan persis blok "kiri" di g.c(): kamera ikut scroll di area tengah. */
++    private void stepLeft(int speedX) {
++        int k = getInt(fShipX);
++        if (((k >> 8) - SHIP_SIZE) < CAM_EDGE && camBool(mCanScrollLeft)) {
++            camCall(mScrollLeft);
++            k -= speedX;
++        } else {
++            k -= speedX + CAM_STEP_FIXED;
++        }
++        if (k < 0) k = 0;
++        setInt(fShipX, k);
++    }
++
++    /** Salinan persis blok "kanan" di g.c(). */
++    private void stepRight(int speedX) {
++        int k = getInt(fShipX);
++        if (((k >> 8) + SHIP_SIZE) > CAM_EDGE && camBool(mCanScrollRight)) {
++            camCall(mScrollRight);
++            k += speedX;
++        } else {
++            k += speedX + CAM_STEP_FIXED;
++        }
++        if (((k >> 8) + SHIP_SIZE) > FIELD_W) k = FIXED_MAX_X;
++        setInt(fShipX, k);
++    }
++
++    // ======================= Tombol (menu / start) ===========================
++
++    private Field fire() { return fFire; }
++
++    /** Tekan sebentar satu tombol game (flag public di kelas a), lepas otomatis. */
++    private void pulse(Field flag) {
++        setBool(flag, true);
++        setBool(fAnyKey, true);
++        releaseAt = System.currentTimeMillis() + 60;
++    }
++
++    private void releaseKeys() {
++        releaseAt = 0;
++        setBool(fLeft, false); setBool(fRight, false); setBool(fUp, false);
++        setBool(fDown, false); setBool(fFire, false);  setBool(fAnyKey, false);
++    }
++
++    // ======================= Util ============================================
++
++    private boolean isPlayingState() { return getInt(fState) == STATE_PLAYING; }
++    private boolean paused()         { return getBool(fPaused); }
++    private static double clamp(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
++
++    private Object cam() { try { return fCam.get(game); } catch (Exception e) { throw wrap(e); } }
++    private boolean camBool(Method m) {
++        try { Object c = cam(); return c != null && ((Boolean) m.invoke(c)).booleanValue(); }
++        catch (Exception e) { throw wrap(e); }
++    }
++    private void camCall(Method m) { try { Object c = cam(); if (c != null) m.invoke(c); } catch (Exception e) { throw wrap(e); } }
++
++    private int  getInt(Field f)            { try { return f.getInt(game); }      catch (Exception e) { throw wrap(e); } }
++    private void setInt(Field f, int v)     { try { f.setInt(game, v); }          catch (Exception e) { throw wrap(e); } }
++    private boolean getBool(Field f)        { try { return f.getBoolean(game); }  catch (Exception e) { throw wrap(e); } }
++    private void setBool(Field f, boolean v){ try { f.setBoolean(game, v); }      catch (Exception e) { throw wrap(e); } }
++    private static RuntimeException wrap(Exception e) { return new IllegalStateException(e); }
++
++    /** Cari field berdasarkan nama + tipe, naik ke superclass bila perlu. */
++    private static Field field(Class<?> c, String name, Class<?> type) {
++        for (Class<?> k = c; k != null; k = k.getSuperclass()) {
++            for (Field f : k.getDeclaredFields()) {
++                if (f.getName().equals(name) && f.getType() == type) { f.setAccessible(true); return f; }
++            }
++        }
++        throw new IllegalStateException("Field tidak ditemukan: " + name + ":" + type
++                + " (versi game berbeda dari v0.0.13?)");
++    }
++
++    private static Field fieldByTypeName(Class<?> c, String name, String typeName) {
++        for (Class<?> k = c; k != null; k = k.getSuperclass()) {
++            for (Field f : k.getDeclaredFields()) {
++                if (f.getName().equals(name) && f.getType().getName().equals(typeName)) {
++                    f.setAccessible(true); return f;
++                }
++            }
++        }
++        throw new IllegalStateException("Field tidak ditemukan: " + name + ":" + typeName);
++    }
++
++    /** Method tanpa parameter berdasarkan nama + tipe return (b punya a()Z dan a()I, dst). */
++    private static Method method(Class<?> c, String name, Class<?> ret) {
++        for (Method m : c.getDeclaredMethods()) {
++            if (m.getName().equals(name) && m.getParameterTypes().length == 0 && m.getReturnType() == ret) {
++                m.setAccessible(true); return m;
++            }
++        }
++        throw new IllegalStateException("Method tidak ditemukan: " + name + "()" + ret);
++    }
++}
